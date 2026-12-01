@@ -4,7 +4,7 @@ const test = require('ava');
 const sinon = require('sinon');
 const proxyquire = require('proxyquire').noCallThru();
 
-const { buildOrgPolicy, buildAccountPolicy } = require('../index');
+const { buildOrgPolicy, buildAccountPolicy, DEFAULT_LIFECYCLE_POLICY, lifecyclePolicyText } = require('../index');
 
 // ─── Pure function tests (no mocking needed) ──────────────────────────────────
 
@@ -97,6 +97,7 @@ const makeCoreMock = (inputs = {}) => ({
   setOutput: sinon.stub(),
   setFailed: sinon.stub(),
   info: sinon.stub(),
+  warning: sinon.stub(),
 });
 
 const makeAction = (coreMock, ecrMock) => {
@@ -112,6 +113,7 @@ const makeAction = (coreMock, ecrMock) => {
       ECR: ECRClass,
       DescribeRepositoriesCommand: class {},
       CreateRepositoryCommand: class {},
+      PutLifecyclePolicyCommand: class { constructor(p) { this.input = p; } },
       SetRepositoryPolicyCommand: class { constructor(p) { this.input = p; } },
     },
   });
@@ -205,4 +207,103 @@ test('executeGitHubAction skips policy update when policy is unchanged', async (
 
   const policyUpdateCalled = sendStub.args.some((args) => args[0].input?.policyText);
   t.false(policyUpdateCalled, 'SetRepositoryPolicyCommand should not be called when policy is unchanged');
+});
+
+// ─── Lifecycle policy on new repositories ─────────────────────────────────────
+
+test('lifecyclePolicyText defaults to the Phase 2 policy, accepts none and custom JSON', (t) => {
+  const policy = JSON.parse(lifecyclePolicyText(''));
+  t.deepEqual(policy, DEFAULT_LIFECYCLE_POLICY);
+  const [untagged, tagged] = policy.rules;
+  t.deepEqual(untagged.selection, { tagStatus: 'untagged', countType: 'sinceImagePushed', countUnit: 'days', countNumber: 7 });
+  t.deepEqual(tagged.selection, { tagStatus: 'tagged', tagPatternList: ['*'], countType: 'imageCountMoreThan', countNumber: 300 });
+
+  t.is(lifecyclePolicyText(' none '), null);
+  t.is(lifecyclePolicyText('NONE'), null);
+  t.is(lifecyclePolicyText('{"rules":[]}'), '{"rules":[]}');
+  t.throws(() => lifecyclePolicyText('{not json'));
+});
+
+// Describe says the repository doesn't exist, so the action creates it.
+const newRepoSend = () => {
+  const send = sinon.stub();
+  send.onCall(0).rejects({ name: 'RepositoryNotFoundException' });
+  send.onCall(1).resolves({ repository: { repositoryName: 'new-repo', repositoryArn: 'arn', repositoryUri: 'uri' } });
+  send.resolves({});
+  return send;
+};
+const lifecycleCalls = (send) => send.args.filter((args) => args[0].input?.lifecyclePolicyText);
+
+test('executeGitHubAction sets the default lifecycle policy on a new repository', async (t) => {
+  const core = makeCoreMock({ 'ecr-name': 'new-repo', 'pull-account-ids': '111111111111' });
+  const send = newRepoSend();
+  const { executeGitHubAction } = makeAction(core, makeEcrMock({ send }));
+
+  await executeGitHubAction();
+
+  t.false(core.setFailed.called);
+  const calls = lifecycleCalls(send);
+  t.is(calls.length, 1);
+  t.is(calls[0][0].input.repositoryName, 'new-repo');
+  t.deepEqual(JSON.parse(calls[0][0].input.lifecyclePolicyText), DEFAULT_LIFECYCLE_POLICY);
+  t.true(core.setOutput.calledWith('ecr-name', 'new-repo'));
+});
+
+test('executeGitHubAction sets a custom lifecycle policy on a new repository', async (t) => {
+  const custom = '{"rules":[{"rulePriority":1,"selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":50},"action":{"type":"expire"}}]}';
+  const core = makeCoreMock({ 'ecr-name': 'new-repo', 'lifecycle-policy': custom });
+  const send = newRepoSend();
+  const { executeGitHubAction } = makeAction(core, makeEcrMock({ send }));
+
+  await executeGitHubAction();
+
+  t.is(lifecycleCalls(send)[0][0].input.lifecyclePolicyText, custom);
+});
+
+test('executeGitHubAction sets no lifecycle policy when lifecycle-policy is none', async (t) => {
+  const core = makeCoreMock({ 'ecr-name': 'new-repo', 'lifecycle-policy': 'none' });
+  const send = newRepoSend();
+  const { executeGitHubAction } = makeAction(core, makeEcrMock({ send }));
+
+  await executeGitHubAction();
+
+  t.false(core.setFailed.called);
+  t.is(lifecycleCalls(send).length, 0);
+});
+
+test('executeGitHubAction does not touch the lifecycle policy of an existing repository', async (t) => {
+  const core = makeCoreMock({ 'ecr-name': 'my-repo', 'pull-account-ids': '111111111111' });
+  const send = sinon.stub().resolves({ repositories: [{ repositoryName: 'my-repo', repositoryArn: 'arn', repositoryUri: 'uri' }] });
+  const { executeGitHubAction } = makeAction(core, makeEcrMock({ send }));
+
+  await executeGitHubAction();
+
+  t.is(lifecycleCalls(send).length, 0);
+});
+
+test('executeGitHubAction warns and carries on when the lifecycle policy cannot be set', async (t) => {
+  const core = makeCoreMock({ 'ecr-name': 'new-repo', 'pull-account-ids': '111111111111' });
+  const send = newRepoSend();
+  send.onCall(2).rejects({ name: 'AccessDeniedException', message: 'not allowed' });
+  const { executeGitHubAction } = makeAction(core, makeEcrMock({ send }));
+
+  await executeGitHubAction();
+
+  t.false(core.setFailed.called);
+  t.true(core.warning.calledOnce);
+  t.regex(core.warning.firstCall.args[0], /AccessDeniedException/);
+  t.truthy(send.args.find((args) => args[0].input?.policyText), 'the repository policy is still set');
+  t.true(core.setOutput.calledWith('ecr-uri', 'uri'));
+});
+
+test('executeGitHubAction fails before calling ECR when lifecycle-policy is not JSON', async (t) => {
+  const core = makeCoreMock({ 'ecr-name': 'new-repo', 'lifecycle-policy': '{not json' });
+  const send = newRepoSend();
+  const { executeGitHubAction } = makeAction(core, makeEcrMock({ send }));
+
+  await executeGitHubAction();
+
+  t.true(core.setFailed.calledOnce);
+  t.regex(core.setFailed.firstCall.args[0], /'lifecycle-policy' must be empty, 'none' or a JSON lifecycle policy/);
+  t.false(send.called);
 });

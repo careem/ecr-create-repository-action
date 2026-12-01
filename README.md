@@ -4,7 +4,7 @@ This GitHub action creates a new AWS ECR repository.
 
 In case a ECR repository with the same name already exists, it will exit.
 The name for the AWS ECR repository can be specified or it will fallback to the current git repository name.
-On creation a lifecycle is added that removes untagged images after 30 days.
+When it creates a repository, it also sets a lifecycle policy (see `lifecycle-policy` below). It doesn't change the lifecycle policy of a repository that already exists.
 
 ## Usage
 
@@ -87,6 +87,23 @@ env INPUT_ECR-NAME=foobar node index.js;
 The ECR repository name is optional.
 It will fallback to the name of git repository where action is executed from.
 
+### `lifecycle-policy`
+
+The lifecycle policy to set when the action creates the repository, as JSON. Optional.
+By default it sets the policy of the "ECRs lifecycle Policy" PCR (IE-77580):
+
+1. Expire untagged images older than 7 days.
+2. Keep the 300 most recently pushed tagged images and expire the rest.
+
+Set it to `none` to create the repository without a lifecycle policy.
+If the role can't set the policy, the action logs a warning and carries on.
+
+```yaml
+      - uses: careem/ecr-create-repository-action@v1
+        with:
+          lifecycle-policy: none
+```
+
 ## Outputs
 
 ### `ecr-name`
@@ -121,7 +138,10 @@ The action needs the following IAM permission to work properly:
       "Action": [
         "ecr:DescribeRepositories",
         "ecr:CreateRepository",
-        "ecr:PutLifecyclePolicy"
+        "ecr:TagResource",
+        "ecr:PutLifecyclePolicy",
+        "ecr:GetRepositoryPolicy",
+        "ecr:SetRepositoryPolicy"
       ],
       "Resource": [
         "arn:aws:ecr:<REGION>:<ACCOUNT_ID>:repository/<REPO_NAME>"

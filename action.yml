@@ -26,6 +26,14 @@ inputs:
       AWS Organization ID used when allow-org-pull is true (e.g. o-0xh5ns90gb).
       Required when allow-org-pull is true.
     required: false
+  lifecycle-policy:
+    description: >
+      Lifecycle policy (JSON) to set when the action creates the repository.
+      If not provided, the default policy is set: expire untagged images older
+      than 7 days, and keep the 300 most recently pushed tagged images.
+      'none' sets no policy. Existing repositories are not changed.
+    required: false
+    default: ''
 outputs:
   ecr-name:
     description: The name of the ECR repository. Same as `ecr-name` in inputs.
