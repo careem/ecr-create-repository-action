@@ -90,17 +90,21 @@ It will fallback to the name of git repository where action is executed from.
 ### `lifecycle-policy`
 
 The lifecycle policy to set when the action creates the repository, as JSON. Optional.
-By default it sets the policy of the "ECRs lifecycle Policy" PCR (IE-77580):
+By default it sets this policy:
 
 1. Expire untagged images older than 7 days.
 2. Keep the 300 most recently pushed tagged images and expire the rest.
 
 Set it to `none` to create the repository without a lifecycle policy.
-If the role can't set the policy, the action logs a warning and carries on.
+Any other value must be a JSON object with a non-empty `rules` array. If it isn't, the step fails before it calls ECR.
+
+If ECR rejects the policy, or the role can't set it, the action logs a warning and carries on.
+Later runs don't retry, because the action only sets a policy on a repository it creates. Set the policy on that repository yourself.
 
 ```yaml
-      - uses: careem/ecr-create-repository-action@v1
+      - uses: careem/ecr-create-repository-action@v1.2.0
         with:
+          pull-account-ids: "123456789012"
           lifecycle-policy: none
 ```
 

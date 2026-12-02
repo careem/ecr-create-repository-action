@@ -40,12 +40,17 @@ const DEFAULT_LIFECYCLE_POLICY = {
 };
 
 // Returns the lifecycle policy text to set on a new repository, or null for 'none'.
-// Throws if the input is neither empty, 'none' nor JSON.
+// Throws if the input is neither empty, 'none' nor a JSON object with a non-empty
+// "rules" array. ECR checks the rules themselves when the policy is set.
 const lifecyclePolicyText = (input) => {
   const value = (input || '').trim();
   if (value === '') return JSON.stringify(DEFAULT_LIFECYCLE_POLICY);
   if (value.toLowerCase() === 'none') return null;
-  JSON.parse(value);
+  const policy = JSON.parse(value);
+  if (policy === null || typeof policy !== 'object' || Array.isArray(policy)
+      || !Array.isArray(policy.rules) || policy.rules.length === 0) {
+    throw new Error('expected a JSON object with a non-empty "rules" array');
+  }
   return value;
 };
 
@@ -54,6 +59,7 @@ const executeGitHubAction = async () => {
   const pullAccountIds = core.getInput('pull-account-ids') || '';
   const allowOrgPull = core.getInput('allow-org-pull') === 'true';
   const orgId = core.getInput('org-id') || '';
+  const lifecycleInput = (core.getInput('lifecycle-policy') || '').trim();
   let wantedEcrRepo;
   let policyText;
 
@@ -63,7 +69,7 @@ const executeGitHubAction = async () => {
   }
 
   try {
-    policyText = lifecyclePolicyText(core.getInput('lifecycle-policy'));
+    policyText = lifecyclePolicyText(lifecycleInput);
   } catch (error) {
     core.setFailed(`'lifecycle-policy' must be empty, 'none' or a JSON lifecycle policy: ${error.message}`);
     return;
@@ -75,6 +81,9 @@ const executeGitHubAction = async () => {
     wantedEcrRepo = wantedEcrRepo.repositories[0];
 
     core.info(`ECR repo '${ecrRepoName}' already exists.`);
+    if (lifecycleInput !== '' && policyText !== null) {
+      core.info("'lifecycle-policy' is not applied: the action sets a lifecycle policy only on a repository it creates.");
+    }
   } catch (error) {
     if (error.name !== 'RepositoryNotFoundException') {
       throw error;
@@ -109,7 +118,8 @@ const createNewEcrRepo = async (repoName, tags) => {
 
 // Only for repositories this action creates; existing ones keep their policy.
 // A failure is a warning, not an error, so that a role without
-// ecr:PutLifecyclePolicy doesn't break the build.
+// ecr:PutLifecyclePolicy doesn't break the build. ECR also reports a policy it
+// rejects as an error (InvalidParameterException), so that ends up here too.
 const setLifecyclePolicy = async (repoName, policyText) => {
   if (policyText === null) {
     core.info(`No lifecycle policy set on '${repoName}', because 'lifecycle-policy' is 'none'.`);
@@ -121,7 +131,7 @@ const setLifecyclePolicy = async (repoName, policyText) => {
   try {
     await ecr.send(new PutLifecyclePolicyCommand({ repositoryName: repoName, lifecyclePolicyText: policyText }));
   } catch (error) {
-    core.warning(`Could not set the lifecycle policy on '${repoName}', so it keeps every image: ${error.name}: ${error.message}`);
+    core.warning(`Could not set the lifecycle policy on '${repoName}', so it keeps every image. Later runs don't retry, because the repository now exists. ${error.name}: ${error.message}`);
   }
 };
 
